@@ -9,6 +9,7 @@ import { chatCodexOAuth } from "./providers/codex-oauth.js";
 import { passThrough } from "./providers/anthropic-pass.js";
 import { preprocessImages } from "./vision-preprocess.js";
 import { withAggregatedReply } from "./sse-aggregator.js";
+import { registerAnthropicTokenCountRoute } from "./anthropic-token-count.js";
 import {
   buildLoginUrl,
   handleOAuthCallback,
@@ -301,6 +302,8 @@ fastify.post("/codex/logout", async () => {
   await codexLogout();
   return { ok: true, message: "Logged out of OpenAI" };
 });
+
+registerAnthropicTokenCountRoute(fastify);
 
 // Main messages endpoint - routes by model prefix
 fastify.post("/v1/messages", async (req, res) => {
