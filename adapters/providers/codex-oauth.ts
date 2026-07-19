@@ -22,10 +22,15 @@ import { FastifyReply } from "fastify";
 import { getCodexAccessToken, getCodexAccountId } from "../openai-auth.js";
 import { sendEvent } from "../sse.js";
 import {
+  appendReasoningTurn,
+  assistantTextHash,
   conversationKey,
-  reasoningItems,
-  setReasoningItems,
+  reasoningTurns,
+  replaceReasoningTurns,
   threadIdFor,
+  type ReasoningAnchor,
+  type ReasoningItem,
+  type ReasoningTurn,
 } from "../codex-reasoning-cache.js";
 import type {
   AnthropicContentBlock,
@@ -107,11 +112,7 @@ type ResponseMessageContent =
   | { type: "input_image"; image_url: string; detail?: "auto" | "low" | "high" }
   | { type: "output_text"; text: string };
 
-export type ReasoningResponseItem = {
-  type: "reasoning";
-  summary: Array<{ type: "summary_text"; text: string }>;
-  encrypted_content?: string | null;
-};
+export type ReasoningResponseItem = ReasoningItem;
 
 export type ResponseItem =
   | {
@@ -242,76 +243,213 @@ export function normalizeMessagesForResponses(messages: AnthropicMessage[]): Ant
   ];
 }
 
-export function toResponsesInput(
-  messages: AnthropicMessage[],
-  injectedReasoning: ResponseItem[] = [],
-): ResponseItem[] {
-  const out: ResponseItem[] = [];
-  // Encrypted reasoning carries the prior turn's chain of thought; inject before the new user turn.
-  out.push(...injectedReasoning);
+type AssistantTurnDescriptor = {
+  assistantOrdinal: number;
+  text: string;
+  callIds: string[];
+};
 
-  for (const m of messages) {
-    if (typeof m.content === "string") {
-      out.push({
-        type: "message",
-        role: toInputRole(m.role),
-        content: [
-          m.role === "assistant"
-            ? { type: "output_text", text: m.content }
-            : { type: "input_text", text: m.content },
-        ],
-      });
-      continue;
-    }
+export type ResponsesInputBuildResult = {
+  input: ResponseItem[];
+  matchedTurns: ReasoningTurn[];
+  droppedTurns: ReasoningTurn[];
+  injectedReasoningItems: number;
+};
 
-    const inlineContent: ResponseMessageContent[] = [];
-    const trailingItems: ResponseItem[] = [];
-    for (const block of m.content as AnthropicContentBlock[]) {
-      switch (block.type) {
-        case "text":
-          inlineContent.push(
-            m.role === "assistant"
-              ? { type: "output_text", text: block.text }
-              : { type: "input_text", text: block.text },
-          );
-          break;
-        case "image":
-          inlineContent.push({ type: "input_image", image_url: imageUrlForBlock(block) });
-          break;
-        case "tool_use":
-          trailingItems.push({
-            type: "function_call",
-            call_id: block.id,
-            name: block.name,
-            arguments:
-              typeof block.input === "string" ? block.input : JSON.stringify(block.input ?? {}),
-          });
-          break;
-        case "tool_result":
-          trailingItems.push({
-            type: "function_call_output",
-            call_id: block.tool_use_id,
-            output: stringifyToolResult(block.content),
-          });
-          break;
-        case "thinking":
-        case "redacted_thinking":
-          // Claude Code may replay historical Anthropic thinking blocks on every
-          // turn. They are not reusable Codex reasoning state; the only reasoning
-          // we should echo back is the encrypted_content returned by Responses
-          // and stored in our cache. Re-sending thinking summaries here can make
-          // long resumed sessions exceed the upstream context window.
-          break;
-      }
-    }
-
-    if (inlineContent.length) {
-      out.push({ type: "message", role: toInputRole(m.role), content: inlineContent });
-    }
-    if (trailingItems.length) out.push(...trailingItems);
+function assistantDescriptor(
+  message: AnthropicMessage,
+  assistantOrdinal: number,
+): AssistantTurnDescriptor {
+  if (typeof message.content === "string") {
+    return { assistantOrdinal, text: message.content, callIds: [] };
   }
 
-  return out;
+  const blocks = message.content as AnthropicContentBlock[];
+  return {
+    assistantOrdinal,
+    text: blocks
+      .filter((block): block is Extract<AnthropicContentBlock, { type: "text" }> => block.type === "text")
+      .map((block) => block.text)
+      .join(""),
+    callIds: blocks
+      .filter((block): block is Extract<AnthropicContentBlock, { type: "tool_use" }> => block.type === "tool_use")
+      .map((block) => block.id),
+  };
+}
+
+function assistantDescriptors(messages: AnthropicMessage[]): AssistantTurnDescriptor[] {
+  const descriptors: AssistantTurnDescriptor[] = [];
+  let ordinal = 0;
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    descriptors.push(assistantDescriptor(message, ordinal));
+    ordinal += 1;
+  }
+  return descriptors;
+}
+
+function sameOrderedValues(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function anchorMatchesDescriptor(anchor: ReasoningAnchor, descriptor: AssistantTurnDescriptor): boolean {
+  if (anchor.kind === "tool_calls") {
+    return sameOrderedValues(anchor.callIds, descriptor.callIds);
+  }
+  return assistantTextHash(descriptor.text) === anchor.textHash;
+}
+
+function rebaseTurn(turn: ReasoningTurn, assistantOrdinal: number): ReasoningTurn {
+  if (turn.anchor.kind === "tool_calls") {
+    return {
+      ...turn,
+      anchor: { ...turn.anchor, callIds: [...turn.anchor.callIds], assistantOrdinal },
+      items: turn.items.map((item) => ({ ...item, summary: item.summary.map((summary) => ({ ...summary })) })),
+    };
+  }
+  return {
+    ...turn,
+    anchor: { ...turn.anchor, assistantOrdinal },
+    items: turn.items.map((item) => ({ ...item, summary: item.summary.map((summary) => ({ ...summary })) })),
+  };
+}
+
+function matchReasoningTurns(
+  descriptors: AssistantTurnDescriptor[],
+  cachedTurns: ReasoningTurn[],
+): { matchedTurns: ReasoningTurn[]; droppedTurns: ReasoningTurn[] } {
+  const directOrdinals = new Set<number>();
+  const allDirect = cachedTurns.every((turn) => {
+    const descriptor = descriptors[turn.anchor.assistantOrdinal];
+    if (!descriptor || directOrdinals.has(descriptor.assistantOrdinal)) return false;
+    if (!anchorMatchesDescriptor(turn.anchor, descriptor)) return false;
+    directOrdinals.add(descriptor.assistantOrdinal);
+    return true;
+  });
+
+  if (allDirect) {
+    return { matchedTurns: cachedTurns, droppedTurns: [] };
+  }
+
+  // A missed ordinal means Claude Code rewrote its history (for example during
+  // compaction). Revalidate every turn chronologically and retain only anchors
+  // that can still be placed unambiguously in the rewritten transcript.
+  const matchedTurns: ReasoningTurn[] = [];
+  const droppedTurns: ReasoningTurn[] = [];
+  let descriptorIndex = 0;
+  for (const turn of cachedTurns) {
+    let foundIndex = -1;
+    for (let i = descriptorIndex; i < descriptors.length; i += 1) {
+      if (anchorMatchesDescriptor(turn.anchor, descriptors[i])) {
+        foundIndex = i;
+        break;
+      }
+    }
+    if (foundIndex === -1) {
+      droppedTurns.push(turn);
+      continue;
+    }
+    matchedTurns.push(rebaseTurn(turn, descriptors[foundIndex].assistantOrdinal));
+    descriptorIndex = foundIndex + 1;
+  }
+  return { matchedTurns, droppedTurns };
+}
+
+function appendConvertedMessage(out: ResponseItem[], message: AnthropicMessage) {
+  if (typeof message.content === "string") {
+    out.push({
+      type: "message",
+      role: toInputRole(message.role),
+      content: [
+        message.role === "assistant"
+          ? { type: "output_text", text: message.content }
+          : { type: "input_text", text: message.content },
+      ],
+    });
+    return;
+  }
+
+  const inlineContent: ResponseMessageContent[] = [];
+  const trailingItems: ResponseItem[] = [];
+  for (const block of message.content as AnthropicContentBlock[]) {
+    switch (block.type) {
+      case "text":
+        inlineContent.push(
+          message.role === "assistant"
+            ? { type: "output_text", text: block.text }
+            : { type: "input_text", text: block.text },
+        );
+        break;
+      case "image":
+        inlineContent.push({ type: "input_image", image_url: imageUrlForBlock(block) });
+        break;
+      case "tool_use":
+        trailingItems.push({
+          type: "function_call",
+          call_id: block.id,
+          name: block.name,
+          arguments:
+            typeof block.input === "string" ? block.input : JSON.stringify(block.input ?? {}),
+        });
+        break;
+      case "tool_result":
+        trailingItems.push({
+          type: "function_call_output",
+          call_id: block.tool_use_id,
+          output: stringifyToolResult(block.content),
+        });
+        break;
+      case "thinking":
+      case "redacted_thinking":
+        // Claude Code may replay historical Anthropic thinking blocks on every
+        // turn. They are not reusable Codex reasoning state; the only reasoning
+        // we should echo back is encrypted Responses state matched to its anchor.
+        break;
+    }
+  }
+
+  if (inlineContent.length) {
+    out.push({ type: "message", role: toInputRole(message.role), content: inlineContent });
+  }
+  if (trailingItems.length) out.push(...trailingItems);
+}
+
+export function buildResponsesInput(
+  messages: AnthropicMessage[],
+  cachedTurns: ReasoningTurn[],
+): ResponsesInputBuildResult {
+  const descriptors = assistantDescriptors(messages);
+  const { matchedTurns, droppedTurns } = matchReasoningTurns(descriptors, cachedTurns);
+  const reasoningByAssistantOrdinal = new Map<number, ReasoningItem[]>();
+  for (const turn of matchedTurns) {
+    const items = reasoningByAssistantOrdinal.get(turn.anchor.assistantOrdinal) ?? [];
+    items.push(...turn.items);
+    reasoningByAssistantOrdinal.set(turn.anchor.assistantOrdinal, items);
+  }
+
+  const input: ResponseItem[] = [];
+  let assistantOrdinal = 0;
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      input.push(...(reasoningByAssistantOrdinal.get(assistantOrdinal) ?? []));
+      appendConvertedMessage(input, message);
+      assistantOrdinal += 1;
+      continue;
+    }
+    appendConvertedMessage(input, message);
+  }
+
+  return {
+    input,
+    matchedTurns,
+    droppedTurns,
+    injectedReasoningItems: matchedTurns.reduce((count, turn) => count + turn.items.length, 0),
+  };
+}
+
+/** Convert a transcript without replaying any cached Responses reasoning. */
+export function toResponsesInput(messages: AnthropicMessage[]): ResponseItem[] {
+  return buildResponsesInput(messages, []).input;
 }
 
 // ── Reasoning effort mapping ─────────────────────────────────────────
@@ -465,10 +603,19 @@ async function chatCodexOAuthInner(
   const trailingDeveloperMoved = messages === body.messages ? 0 : trailingDeveloperMessageCount(body.messages);
   const convoKey = conversationKey(messages);
   const reasoningCacheDisabled = process.env.CCX_DISABLE_REASONING_CACHE === "1";
-  const cachedReasoning = reasoningCacheDisabled ? [] : (reasoningItems(convoKey) as ResponseItem[]);
+  const cachedTurns = reasoningCacheDisabled ? [] : reasoningTurns(convoKey);
+  const cachedReasoningItems = cachedTurns.reduce((count, turn) => count + turn.items.length, 0);
   const promptCacheKey = threadIdFor(convoKey);
-
-  const input = toResponsesInput(messages, cachedReasoning);
+  const inputBuild = buildResponsesInput(messages, cachedTurns);
+  const input = inputBuild.input;
+  if (!reasoningCacheDisabled && inputBuild.droppedTurns.length) {
+    replaceReasoningTurns(convoKey, inputBuild.matchedTurns);
+    const droppedItems = inputBuild.droppedTurns.reduce((count, turn) => count + turn.items.length, 0);
+    console.log(
+      `[codex] reasoning cache reconciled droppedTurns=${inputBuild.droppedTurns.length} droppedItems=${droppedItems} retainedTurns=${inputBuild.matchedTurns.length} reason=history-rewrite`,
+    );
+  }
+  const nextAssistantOrdinal = messages.filter((message) => message.role === "assistant").length;
   const tools = toResponsesTools(body.tools);
   const verbosity = textVerbosity();
   const summary = reasoningSummary();
@@ -513,13 +660,12 @@ async function chatCodexOAuthInner(
   }
 
   const reqJson = JSON.stringify(reqBody);
-  const reasoningInputCount = input.filter((item) => item.type === "reasoning").length;
   const functionCallCount = input.filter((item) => item.type === "function_call").length;
   const functionOutputCount = input.filter((item) => item.type === "function_call_output").length;
   const lastInput = responseItemSummary(input.at(-1));
 
   console.log(
-    `[codex] ${isOAuth ? "ChatGPT" : "API"} | model="${model}" messages=${messages.length} systemChars=${instructions.length} items=${input.length} tools=${tools.length} reasoning=${effectiveEffort}${isCompaction ? " compaction=1" : ""} cache=${cachedReasoning.length}${reasoningCacheDisabled ? " cacheDisabled=1" : ""} movedTrailingDeveloper=${trailingDeveloperMoved} reqKiB=${(reqJson.length / 1024).toFixed(1)} reasoningItems=${reasoningInputCount} fnCalls=${functionCallCount} fnOutputs=${functionOutputCount} last=${JSON.stringify(lastInput)}`,
+    `[codex] ${isOAuth ? "ChatGPT" : "API"} | model="${model}" messages=${messages.length} systemChars=${instructions.length} items=${input.length} tools=${tools.length} reasoning=${effectiveEffort}${isCompaction ? " compaction=1" : ""} cache=${cachedReasoningItems} reasoningTurns=${cachedTurns.length} matchedReasoningTurns=${inputBuild.matchedTurns.length} droppedReasoningTurns=${inputBuild.droppedTurns.length}${reasoningCacheDisabled ? " cacheDisabled=1" : ""} movedTrailingDeveloper=${trailingDeveloperMoved} reqKiB=${(reqJson.length / 1024).toFixed(1)} reasoningItems=${inputBuild.injectedReasoningItems} fnCalls=${functionCallCount} fnOutputs=${functionOutputCount} last=${JSON.stringify(lastInput)}`,
   );
 
   const upstream = await fetchCodexWithRetry(url, {
@@ -533,7 +679,12 @@ async function chatCodexOAuthInner(
     throw new Error(`OpenAI ${upstream.status}: ${text.slice(0, 500)}`);
   }
 
-  await pumpResponsesStream(res, upstream.body, model, convoKey);
+  await pumpResponsesStream(res, upstream.body, model, {
+    convoKey,
+    nextAssistantOrdinal,
+    cacheEnabled: !reasoningCacheDisabled,
+    isCompaction,
+  });
 }
 
 // ── SSE pump: Responses API events → Anthropic SSE events ────────────
@@ -545,7 +696,9 @@ type StreamState = {
   textOpen: boolean;
   blockIndex: number;
   funcCallByItemId: Map<string, { blockIndex: number; name: string; callId: string }>;
+  responseCallIds: string[];
   newReasoningItems: ReasoningResponseItem[];
+  outputText: string;
   textChars: number;
   thinkingChars: number;
   toolCalls: number;
@@ -582,7 +735,9 @@ function makeState(): StreamState {
     textOpen: false,
     blockIndex: 0,
     funcCallByItemId: new Map(),
+    responseCallIds: [],
     newReasoningItems: [],
+    outputText: "",
     textChars: 0,
     thinkingChars: 0,
     toolCalls: 0,
@@ -653,6 +808,7 @@ function closeText(res: FastifyReply, s: StreamState) {
 function emitTextDelta(res: FastifyReply, s: StreamState, model: string, text: string) {
   if (!text) return;
   openText(res, s, model);
+  s.outputText += text;
   s.textChars += text.length;
   sendEvent(res, "content_block_delta", {
     type: "content_block_delta",
@@ -661,11 +817,18 @@ function emitTextDelta(res: FastifyReply, s: StreamState, model: string, text: s
   });
 }
 
+type StreamCacheContext = {
+  convoKey: string;
+  nextAssistantOrdinal: number;
+  cacheEnabled: boolean;
+  isCompaction: boolean;
+};
+
 async function pumpResponsesStream(
   res: FastifyReply,
   body: ReadableStream<Uint8Array>,
   model: string,
-  convoKey: string,
+  cacheContext: StreamCacheContext,
 ) {
   const s = makeState();
 
@@ -700,13 +863,13 @@ async function pumpResponsesStream(
         `[codex proxy error] ${describeFetchError(err)}`,
       );
     }
-    finalize(res, s, model, convoKey);
+    finalize(res, s, model, cacheContext);
     return;
   }
-  finalize(res, s, model, convoKey);
+  finalize(res, s, model, cacheContext);
 }
 
-function finalize(res: FastifyReply, s: StreamState, model: string, convoKey: string) {
+function finalize(res: FastifyReply, s: StreamState, model: string, cacheContext: StreamCacheContext) {
   ensureMessageStarted(res, s, model);
   closeThinking(res, s);
   closeText(res, s);
@@ -715,7 +878,33 @@ function finalize(res: FastifyReply, s: StreamState, model: string, convoKey: st
   }
   s.funcCallByItemId.clear();
 
-  if (s.newReasoningItems.length) setReasoningItems(convoKey, s.newReasoningItems);
+  if (cacheContext.cacheEnabled && s.newReasoningItems.length) {
+    if (cacheContext.isCompaction) {
+      console.log(`[codex] reasoning cache skip compaction items=${s.newReasoningItems.length}`);
+    } else {
+      const anchor: ReasoningAnchor | undefined = s.responseCallIds.length
+        ? {
+            kind: "tool_calls",
+            assistantOrdinal: cacheContext.nextAssistantOrdinal,
+            callIds: [...s.responseCallIds],
+          }
+        : s.outputText
+          ? {
+              kind: "assistant_text",
+              assistantOrdinal: cacheContext.nextAssistantOrdinal,
+              textHash: assistantTextHash(s.outputText),
+            }
+          : undefined;
+      if (anchor) {
+        appendReasoningTurn(cacheContext.convoKey, {
+          anchor,
+          items: s.newReasoningItems,
+        });
+      } else {
+        console.log(`[codex] reasoning cache skip unanchored items=${s.newReasoningItems.length}`);
+      }
+    }
+  }
 
   console.log(
     `[codex] stream done textChars=${s.textChars} thinkingChars=${s.thinkingChars} toolCalls=${s.toolCalls} input=${s.inputTokens} output=${s.outputTokens} cacheRead=${s.cacheReadInputTokens} stop=${s.stopReason}`,
@@ -806,6 +995,7 @@ function handleEvent(
         closeThinking(res, s);
         const callId = item.call_id || item.id || `call_${Date.now()}`;
         const name = item.name || "";
+        if (!s.responseCallIds.includes(callId)) s.responseCallIds.push(callId);
         s.funcCallByItemId.set(item.id || callId, {
           blockIndex: s.blockIndex,
           name,

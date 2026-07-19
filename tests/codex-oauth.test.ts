@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildResponsesInput,
+  chatCodexOAuth,
   toResponsesTools,
   toResponsesToolChoice,
   toResponsesInput,
@@ -22,6 +24,8 @@ import type { AnthropicMessage, AnthropicTool } from "../adapters/types.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("toResponsesTools", () => {
@@ -222,22 +226,228 @@ describe("toResponsesInput", () => {
     ]);
   });
 
-  it("prepends injected reasoning items from the cache", () => {
-    const injected = [
+  it("interleaves cached text reasoning immediately before its historical assistant message", () => {
+    const turn = {
+      anchor: {
+        kind: "assistant_text" as const,
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("first answer"),
+      },
+      items: [cachedReasoning("enc-1")],
+    };
+    const messages: AnthropicMessage[] = [
+      { role: "user", content: "start" },
+      { role: "assistant", content: "first answer" },
+      { role: "user", content: "continue" },
+    ];
+
+    const result = buildResponsesInput(messages, [turn]);
+
+    expect(result.input).toEqual([
       {
-        type: "reasoning" as const,
-        summary: [{ type: "summary_text" as const, text: "prev" }],
-        encrypted_content: "enc_blob",
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "start" }],
+      },
+      cachedReasoning("enc-1"),
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "first answer" }],
+      },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "continue" }],
+      },
+    ]);
+    expect(result.matchedTurns).toEqual([turn]);
+    expect(result.droppedTurns).toEqual([]);
+  });
+
+  it("interleaves tool-call reasoning before assistant text and function calls", () => {
+    const turn = {
+      anchor: {
+        kind: "tool_calls" as const,
+        assistantOrdinal: 0,
+        callIds: ["toolu_1", "toolu_2"],
+      },
+      items: [cachedReasoning("enc-tools")],
+    };
+    const messages: AnthropicMessage[] = [
+      { role: "user", content: "start" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "I will run both." },
+          { type: "tool_use", id: "toolu_1", name: "First", input: {} },
+          { type: "tool_use", id: "toolu_2", name: "Second", input: {} },
+        ],
       },
     ];
-    const messages: AnthropicMessage[] = [{ role: "user", content: "next turn" }];
-    const out = toResponsesInput(messages, injected);
-    expect(out[0]).toEqual(injected[0]);
-    expect(out[1]).toEqual({
-      type: "message",
-      role: "user",
-      content: [{ type: "input_text", text: "next turn" }],
-    });
+
+    const result = buildResponsesInput(messages, [turn]);
+
+    expect(result.input.slice(1)).toEqual([
+      cachedReasoning("enc-tools"),
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "I will run both." }],
+      },
+      { type: "function_call", call_id: "toolu_1", name: "First", arguments: "{}" },
+      { type: "function_call", call_id: "toolu_2", name: "Second", arguments: "{}" },
+    ]);
+  });
+
+  it("drops an unmatched reasoning anchor rather than relocating it", () => {
+    const turn = {
+      anchor: {
+        kind: "assistant_text" as const,
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("not in history"),
+      },
+      items: [cachedReasoning("enc-stale")],
+    };
+
+    const result = buildResponsesInput([{ role: "user", content: "start" }], [turn]);
+
+    expect(result.input).toEqual(toResponsesInput([{ role: "user", content: "start" }]));
+    expect(result.matchedTurns).toEqual([]);
+    expect(result.droppedTurns).toEqual([turn]);
+  });
+
+  it("rebases a validated reasoning turn after a history rewrite changes its assistant ordinal", () => {
+    const turn = {
+      anchor: {
+        kind: "assistant_text" as const,
+        assistantOrdinal: 2,
+        textHash: assistantTextHash("retained answer"),
+      },
+      items: [cachedReasoning("enc-retained")],
+    };
+
+    const result = buildResponsesInput(
+      [
+        { role: "user", content: "rewritten start" },
+        { role: "assistant", content: "retained answer" },
+      ],
+      [turn],
+    );
+
+    expect(result.matchedTurns).toEqual([
+      {
+        ...turn,
+        anchor: { ...turn.anchor, assistantOrdinal: 0 },
+      },
+    ]);
+    expect(result.droppedTurns).toEqual([]);
+    expect(result.input[1]).toEqual(cachedReasoning("enc-retained"));
+  });
+
+  it("rejects a tool-call anchor when historical call IDs have a different order", () => {
+    const turn = {
+      anchor: { kind: "tool_calls" as const, assistantOrdinal: 0, callIds: ["toolu_2", "toolu_1"] },
+      items: [cachedReasoning("enc-wrong-order")],
+    };
+
+    const result = buildResponsesInput(
+      [
+        { role: "user", content: "start" },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "toolu_1", name: "First", input: {} },
+            { type: "tool_use", id: "toolu_2", name: "Second", input: {} },
+          ],
+        },
+      ],
+      [turn],
+    );
+
+    expect(result.matchedTurns).toEqual([]);
+    expect(result.droppedTurns).toEqual([turn]);
+    expect(result.input.some((item) => item.type === "reasoning")).toBe(false);
+  });
+
+  it("keeps identical assistant text distinct by ordinal", () => {
+    const sharedHash = assistantTextHash("same");
+    const turns = [
+      {
+        anchor: { kind: "assistant_text" as const, assistantOrdinal: 0, textHash: sharedHash },
+        items: [cachedReasoning("enc-first")],
+      },
+      {
+        anchor: { kind: "assistant_text" as const, assistantOrdinal: 1, textHash: sharedHash },
+        items: [cachedReasoning("enc-second")],
+      },
+    ];
+    const messages: AnthropicMessage[] = [
+      { role: "user", content: "start" },
+      { role: "assistant", content: "same" },
+      { role: "user", content: "continue" },
+      { role: "assistant", content: "same" },
+    ];
+
+    expect(buildResponsesInput(messages, turns).input.filter((item) => item.type === "reasoning")).toEqual([
+      cachedReasoning("enc-first"),
+      cachedReasoning("enc-second"),
+    ]);
+  });
+
+  it("strict prefix-extension preserves every prior serialized input item", () => {
+    const first = buildResponsesInput([{ role: "user", content: "start" }], []);
+    const second = buildResponsesInput(
+      [
+        { role: "user", content: "start" },
+        { role: "assistant", content: "first answer" },
+        { role: "user", content: "continue" },
+      ],
+      [
+        {
+          anchor: {
+            kind: "assistant_text",
+            assistantOrdinal: 0,
+            textHash: assistantTextHash("first answer"),
+          },
+          items: [cachedReasoning("enc-1")],
+        },
+      ],
+    );
+    const third = buildResponsesInput(
+      [
+        { role: "user", content: "start" },
+        { role: "assistant", content: "first answer" },
+        { role: "user", content: "continue" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "output" }],
+        },
+      ],
+      [
+        {
+          anchor: {
+            kind: "assistant_text",
+            assistantOrdinal: 0,
+            textHash: assistantTextHash("first answer"),
+          },
+          items: [cachedReasoning("enc-1")],
+        },
+        {
+          anchor: { kind: "tool_calls", assistantOrdinal: 1, callIds: ["toolu_1"] },
+          items: [cachedReasoning("enc-2")],
+        },
+      ],
+    );
+
+    expect(second.input.slice(0, first.input.length)).toEqual(first.input);
+    expect(JSON.stringify(second.input.slice(0, first.input.length))).toBe(JSON.stringify(first.input));
+    expect(third.input.slice(0, second.input.length)).toEqual(second.input);
+    expect(JSON.stringify(third.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
   });
 
   it("flattens structured tool_result content into a string", () => {
@@ -309,6 +519,69 @@ describe("normalizeMessagesForResponses", () => {
     ];
 
     expect(normalizeMessagesForResponses(messages)).toBe(messages);
+  });
+
+  it("keeps historical input byte-identical when trailing developer messages move into the new suffix", () => {
+    const prior = [
+      { role: "user", content: "start" },
+      { role: "assistant", content: "first answer" },
+      { role: "user", content: "continue" },
+    ] satisfies AnthropicMessage[];
+    const priorTurns = [
+      {
+        anchor: {
+          kind: "assistant_text" as const,
+          assistantOrdinal: 0,
+          textHash: assistantTextHash("first answer"),
+        },
+        items: [cachedReasoning("enc-1")],
+      },
+    ];
+    const priorInput = buildResponsesInput(prior, priorTurns).input;
+    const turns = [
+      ...priorTurns,
+      {
+        anchor: {
+          kind: "assistant_text" as const,
+          assistantOrdinal: 1,
+          textHash: assistantTextHash("second answer"),
+        },
+        items: [cachedReasoning("enc-2")],
+      },
+    ];
+    const normalized = normalizeMessagesForResponses([
+      ...prior,
+      { role: "assistant", content: "second answer" },
+      { role: "user", content: "latest question" },
+      { role: "system", content: "ambient MCP status" },
+      { role: "developer", content: "skill listing" },
+    ]);
+    const nextInput = buildResponsesInput(normalized, turns).input;
+
+    expect(JSON.stringify(nextInput.slice(0, priorInput.length))).toBe(JSON.stringify(priorInput));
+    expect(nextInput.slice(priorInput.length)).toEqual([
+      cachedReasoning("enc-2"),
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "second answer" }],
+      },
+      {
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: "ambient MCP status" }],
+      },
+      {
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: "skill listing" }],
+      },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "latest question" }],
+      },
+    ]);
   });
 });
 
@@ -633,6 +906,308 @@ function cachedReasoning(encryptedContent: string) {
     encrypted_content: encryptedContent,
   };
 }
+
+function responsesSse(events: Array<Record<string, unknown>>): Response {
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+function streamReply() {
+  const chunks: string[] = [];
+  const raw = {
+    writableEnded: false,
+    write(chunk: string) {
+      chunks.push(chunk);
+      return true;
+    },
+    end() {
+      raw.writableEnded = true;
+    },
+  };
+  return {
+    reply: { raw } as unknown as import("fastify").FastifyReply,
+    output: () => chunks.join(""),
+  };
+}
+
+describe("reasoning cache stream anchoring", () => {
+  it("captures a text anchor and replays it at its original historical position", async () => {
+    const requests: Array<{ input: unknown[]; prompt_cache_key: string }> = [];
+    const upstreamResponses = [
+      responsesSse([
+        { type: "response.output_text.delta", delta: "first answer" },
+        {
+          type: "response.output_item.done",
+          item: { type: "reasoning", summary: [], encrypted_content: "enc-first" },
+        },
+        { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+      ]),
+      responsesSse([
+        { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+      ]),
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return upstreamResponses.shift()!;
+    }));
+    const first = streamReply();
+    const firstBody = {
+      model: "codex",
+      messages: [{ role: "user", content: "stream text anchor start" }],
+    } as const;
+
+    await chatCodexOAuth(first.reply, firstBody, "gpt-5.6-sol", "test-key");
+
+    const key = conversationKey(firstBody.messages);
+    expect(reasoningTurns(key)).toEqual([
+      {
+        anchor: {
+          kind: "assistant_text",
+          assistantOrdinal: 0,
+          textHash: assistantTextHash("first answer"),
+        },
+        items: [cachedReasoning("enc-first")],
+      },
+    ]);
+
+    const second = streamReply();
+    await chatCodexOAuth(
+      second.reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: "stream text anchor start" },
+          { role: "assistant", content: "first answer" },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    expect(requests[1].input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "stream text anchor start" }],
+      },
+      cachedReasoning("enc-first"),
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "first answer" }],
+      },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "continue" }],
+      },
+    ]);
+    expect(requests[1].prompt_cache_key).toBe(requests[0].prompt_cache_key);
+    expect(first.output()).not.toContain("[codex proxy error]");
+  });
+
+  it("captures ordered tool call IDs and replays reasoning before the whole assistant group", async () => {
+    const requests: Array<{ input: unknown[] }> = [];
+    const upstreamResponses = [
+      responsesSse([
+        {
+          type: "response.output_item.added",
+          item: { type: "function_call", id: "item_1", call_id: "toolu_1", name: "First" },
+        },
+        { type: "response.output_item.done", item: { type: "function_call", id: "item_1" } },
+        {
+          type: "response.output_item.added",
+          item: { type: "function_call", id: "item_2", call_id: "toolu_2", name: "Second" },
+        },
+        { type: "response.output_item.done", item: { type: "function_call", id: "item_2" } },
+        {
+          type: "response.output_item.done",
+          item: { type: "reasoning", summary: [], encrypted_content: "enc-tools" },
+        },
+      ]),
+      responsesSse([]),
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return upstreamResponses.shift()!;
+    }));
+    const first = streamReply();
+    const firstBody = {
+      model: "codex",
+      messages: [{ role: "user", content: "stream tool anchor start" }],
+    } as const;
+
+    await chatCodexOAuth(first.reply, firstBody, "gpt-5.6-sol", "test-key");
+
+    const key = conversationKey(firstBody.messages);
+    expect(reasoningTurns(key)).toEqual([
+      {
+        anchor: { kind: "tool_calls", assistantOrdinal: 0, callIds: ["toolu_1", "toolu_2"] },
+        items: [cachedReasoning("enc-tools")],
+      },
+    ]);
+
+    const second = streamReply();
+    await chatCodexOAuth(
+      second.reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: "stream tool anchor start" },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "I will run both." },
+              { type: "tool_use", id: "toolu_1", name: "First", input: {} },
+              { type: "tool_use", id: "toolu_2", name: "Second", input: {} },
+            ],
+          },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    expect(requests[1].input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "stream tool anchor start" }],
+      },
+      cachedReasoning("enc-tools"),
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "I will run both." }],
+      },
+      { type: "function_call", call_id: "toolu_1", name: "First", arguments: "{}" },
+      { type: "function_call", call_id: "toolu_2", name: "Second", arguments: "{}" },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "continue" }],
+      },
+    ]);
+    expect(first.output()).not.toContain("[codex proxy error]");
+  });
+
+  it("does not replay, reconcile, or append reasoning when the cache is disabled", async () => {
+    const firstUser = "disabled cache stream anchor";
+    const key = conversationKey([{ role: "user", content: firstUser }]);
+    appendReasoningTurn(key, {
+      anchor: {
+        kind: "assistant_text",
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("prior answer"),
+      },
+      items: [cachedReasoning("enc-existing")],
+    });
+    vi.stubEnv("CCX_DISABLE_REASONING_CACHE", "1");
+    const requests: Array<{ input: unknown[] }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return responsesSse([
+        { type: "response.output_text.delta", delta: "new answer" },
+        {
+          type: "response.output_item.done",
+          item: { type: "reasoning", summary: [], encrypted_content: "enc-new" },
+        },
+      ]);
+    }));
+    const reply = streamReply();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await chatCodexOAuth(
+      reply.reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: firstUser },
+          { role: "assistant", content: "prior answer" },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    expect(requests[0].input.filter((item) => (item as { type?: string }).type === "reasoning")).toEqual([]);
+    expect(reasoningTurns(key)).toEqual([
+      {
+        anchor: {
+          kind: "assistant_text",
+          assistantOrdinal: 0,
+          textHash: assistantTextHash("prior answer"),
+        },
+        items: [cachedReasoning("enc-existing")],
+      },
+    ]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("does not append the generated Claude Code compaction response", async () => {
+    const firstUser = "compaction stream anchor";
+    const key = conversationKey([{ role: "user", content: firstUser }]);
+    appendReasoningTurn(key, {
+      anchor: {
+        kind: "assistant_text",
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("prior answer"),
+      },
+      items: [cachedReasoning("enc-existing")],
+    });
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      responsesSse([
+        { type: "response.output_text.delta", delta: "compaction summary" },
+        {
+          type: "response.output_item.done",
+          item: { type: "reasoning", summary: [], encrypted_content: "enc-compaction" },
+        },
+      ]),
+    ));
+    const reply = streamReply();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await chatCodexOAuth(
+      reply.reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: firstUser },
+          { role: "assistant", content: "prior answer" },
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.",
+              },
+              { type: "tool_result", tool_use_id: "call_1", content: "done" },
+            ],
+          },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    expect(reasoningTurns(key)).toEqual([
+      {
+        anchor: {
+          kind: "assistant_text",
+          assistantOrdinal: 0,
+          textHash: assistantTextHash("prior answer"),
+        },
+        items: [cachedReasoning("enc-existing")],
+      },
+    ]);
+    expect(error).not.toHaveBeenCalled();
+  });
+});
 
 describe("reasoning turns", () => {
   it("appends reasoning turns without replacing earlier turns", () => {
