@@ -249,10 +249,25 @@ type AssistantTurnDescriptor = {
   callIds: string[];
 };
 
-export type ResponsesInputBuildResult = {
-  input: ResponseItem[];
+type ReasoningAnchorMismatch = {
+  kind: ReasoningAnchor["kind"];
+  assistantOrdinal: number;
+  itemCount: number;
+  storedLength?: number;
+  candidateLength?: number;
+  storedHashPrefix?: string;
+  candidateHashPrefix?: string;
+};
+
+type ReasoningMatchResult = {
   matchedTurns: ReasoningTurn[];
   droppedTurns: ReasoningTurn[];
+  reconciledTurns: ReasoningTurn[];
+  anchorMismatches: ReasoningAnchorMismatch[];
+};
+
+export type ResponsesInputBuildResult = ReasoningMatchResult & {
+  input: ResponseItem[];
   injectedReasoningItems: number;
 };
 
@@ -314,30 +329,74 @@ function rebaseTurn(turn: ReasoningTurn, assistantOrdinal: number): ReasoningTur
   };
 }
 
+function anchorMismatchFor(
+  turn: ReasoningTurn,
+  descriptor: AssistantTurnDescriptor | undefined,
+): ReasoningAnchorMismatch {
+  const mismatch: ReasoningAnchorMismatch = {
+    kind: turn.anchor.kind,
+    assistantOrdinal: turn.anchor.assistantOrdinal,
+    itemCount: turn.items.length,
+  };
+  if (turn.anchor.kind === "assistant_text") {
+    mismatch.storedLength = turn.anchor.textLength;
+    mismatch.candidateLength = descriptor?.text.length ?? 0;
+    mismatch.storedHashPrefix = turn.anchor.textHash.slice(0, 8);
+    mismatch.candidateHashPrefix = descriptor
+      ? assistantTextHash(descriptor.text).slice(0, 8)
+      : "none";
+  }
+  return mismatch;
+}
+
+function hasAssistantOrdinalCollisions(cachedTurns: ReasoningTurn[]): boolean {
+  const ordinals = new Set<number>();
+  for (const turn of cachedTurns) {
+    if (ordinals.has(turn.anchor.assistantOrdinal)) return true;
+    ordinals.add(turn.anchor.assistantOrdinal);
+  }
+  return false;
+}
+
 function matchReasoningTurns(
   descriptors: AssistantTurnDescriptor[],
   cachedTurns: ReasoningTurn[],
-): { matchedTurns: ReasoningTurn[]; droppedTurns: ReasoningTurn[] } {
+): ReasoningMatchResult {
   const directOrdinals = new Set<number>();
-  const allDirect = cachedTurns.every((turn) => {
+  const anchorMismatches: ReasoningAnchorMismatch[] = [];
+  let allDirect = true;
+  for (const turn of cachedTurns) {
     const descriptor = descriptors[turn.anchor.assistantOrdinal];
-    if (!descriptor || directOrdinals.has(descriptor.assistantOrdinal)) return false;
-    if (!anchorMatchesDescriptor(turn.anchor, descriptor)) return false;
+    if (!descriptor || !anchorMatchesDescriptor(turn.anchor, descriptor)) {
+      allDirect = false;
+      anchorMismatches.push(anchorMismatchFor(turn, descriptor));
+      continue;
+    }
+    if (directOrdinals.has(descriptor.assistantOrdinal)) {
+      allDirect = false;
+      continue;
+    }
     directOrdinals.add(descriptor.assistantOrdinal);
-    return true;
-  });
-
-  if (allDirect) {
-    return { matchedTurns: cachedTurns, droppedTurns: [] };
   }
 
-  // A missed ordinal means Claude Code rewrote its history (for example during
-  // compaction). Revalidate every turn chronologically and retain only anchors
-  // that can still be placed unambiguously in the rewritten transcript.
+  const hasOrdinalCollisions = hasAssistantOrdinalCollisions(cachedTurns);
+  if (allDirect) {
+    return {
+      matchedTurns: cachedTurns,
+      droppedTurns: [],
+      reconciledTurns: cachedTurns,
+      anchorMismatches: [],
+    };
+  }
+
+  // A missed ordinal means Claude Code may have rewritten its history or this
+  // slot may contain another colliding conversation. Revalidate chronologically;
+  // this keeps each interleaved conversation's own anchors in stable order.
   const matchedTurns: ReasoningTurn[] = [];
   const droppedTurns: ReasoningTurn[] = [];
+  const matchedByCacheIndex = new Map<number, ReasoningTurn>();
   let descriptorIndex = 0;
-  for (const turn of cachedTurns) {
+  for (const [cacheIndex, turn] of cachedTurns.entries()) {
     let foundIndex = -1;
     for (let i = descriptorIndex; i < descriptors.length; i += 1) {
       if (anchorMatchesDescriptor(turn.anchor, descriptors[i])) {
@@ -349,10 +408,20 @@ function matchReasoningTurns(
       droppedTurns.push(turn);
       continue;
     }
-    matchedTurns.push(rebaseTurn(turn, descriptors[foundIndex].assistantOrdinal));
+    const rebased = rebaseTurn(turn, descriptors[foundIndex].assistantOrdinal);
+    matchedTurns.push(rebased);
+    matchedByCacheIndex.set(cacheIndex, rebased);
     descriptorIndex = foundIndex + 1;
   }
-  return { matchedTurns, droppedTurns };
+
+  return {
+    matchedTurns,
+    droppedTurns,
+    reconciledTurns: hasOrdinalCollisions
+      ? cachedTurns.map((turn, index) => matchedByCacheIndex.get(index) ?? turn)
+      : matchedTurns,
+    anchorMismatches,
+  };
 }
 
 function appendConvertedMessage(out: ResponseItem[], message: AnthropicMessage) {
@@ -419,7 +488,12 @@ export function buildResponsesInput(
   cachedTurns: ReasoningTurn[],
 ): ResponsesInputBuildResult {
   const descriptors = assistantDescriptors(messages);
-  const { matchedTurns, droppedTurns } = matchReasoningTurns(descriptors, cachedTurns);
+  const {
+    matchedTurns,
+    droppedTurns,
+    reconciledTurns,
+    anchorMismatches,
+  } = matchReasoningTurns(descriptors, cachedTurns);
   const reasoningByAssistantOrdinal = new Map<number, ReasoningItem[]>();
   for (const turn of matchedTurns) {
     const items = reasoningByAssistantOrdinal.get(turn.anchor.assistantOrdinal) ?? [];
@@ -443,6 +517,8 @@ export function buildResponsesInput(
     input,
     matchedTurns,
     droppedTurns,
+    reconciledTurns,
+    anchorMismatches,
     injectedReasoningItems: matchedTurns.reduce((count, turn) => count + turn.items.length, 0),
   };
 }
@@ -609,11 +685,27 @@ async function chatCodexOAuthInner(
   const inputBuild = buildResponsesInput(messages, cachedTurns);
   const input = inputBuild.input;
   if (!reasoningCacheDisabled && inputBuild.droppedTurns.length) {
-    replaceReasoningTurns(convoKey, inputBuild.matchedTurns);
     const droppedItems = inputBuild.droppedTurns.reduce((count, turn) => count + turn.items.length, 0);
-    console.log(
-      `[codex] reasoning cache reconciled droppedTurns=${inputBuild.droppedTurns.length} droppedItems=${droppedItems} retainedTurns=${inputBuild.matchedTurns.length} reason=history-rewrite`,
-    );
+    if (!inputBuild.matchedTurns.length) {
+      console.log(
+        `[codex] reasoning cache mismatch cachedTurns=${cachedTurns.length} cachedItems=${cachedReasoningItems} matchedTurns=0 droppedTurns=${inputBuild.droppedTurns.length}`,
+      );
+    } else {
+      replaceReasoningTurns(convoKey, inputBuild.reconciledTurns);
+      console.log(
+        `[codex] reasoning cache reconciled droppedTurns=${inputBuild.droppedTurns.length} droppedItems=${droppedItems} retainedTurns=${inputBuild.reconciledTurns.length} reason=history-rewrite`,
+      );
+    }
+  }
+  if (!reasoningCacheDisabled) {
+    for (const mismatch of inputBuild.anchorMismatches) {
+      const assistantTextMetadata = mismatch.kind === "assistant_text"
+        ? ` storedLength=${mismatch.storedLength ?? -1} candidateLength=${mismatch.candidateLength ?? 0} storedHash=${mismatch.storedHashPrefix} candidateHash=${mismatch.candidateHashPrefix}`
+        : "";
+      console.log(
+        `[codex] reasoning anchor mismatch kind=${mismatch.kind} assistantOrdinal=${mismatch.assistantOrdinal} items=${mismatch.itemCount}${assistantTextMetadata}`,
+      );
+    }
   }
   const nextAssistantOrdinal = messages.filter((message) => message.role === "assistant").length;
   const tools = toResponsesTools(body.tools);
@@ -893,6 +985,7 @@ function finalize(res: FastifyReply, s: StreamState, model: string, cacheContext
               kind: "assistant_text",
               assistantOrdinal: cacheContext.nextAssistantOrdinal,
               textHash: assistantTextHash(s.outputText),
+              textLength: s.outputText.length,
             }
           : undefined;
       if (anchor) {

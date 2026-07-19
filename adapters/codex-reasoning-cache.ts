@@ -27,6 +27,7 @@ export type ReasoningAnchor =
       kind: "assistant_text";
       assistantOrdinal: number;
       textHash: string;
+      textLength?: number;
     };
 
 export type ReasoningTurn = {
@@ -41,6 +42,7 @@ type Entry = {
 };
 
 const TTL_MS = 30 * 60 * 1000;
+const MAX_TURNS_PER_ENTRY = 200;
 const cache = new Map<string, Entry>();
 
 function userTextOf(m: AnthropicMessage): string {
@@ -69,6 +71,7 @@ function cloneAnchor(anchor: ReasoningAnchor): ReasoningAnchor {
     kind: "assistant_text",
     assistantOrdinal: anchor.assistantOrdinal,
     textHash: anchor.textHash,
+    ...(anchor.textLength === undefined ? {} : { textLength: anchor.textLength }),
   };
 }
 
@@ -95,7 +98,7 @@ function isExactTurnDuplicate(a: ReasoningTurn, b: ReasoningTurn): boolean {
 export function conversationKey(messages: AnthropicMessage[]): string {
   const firstUserIdx = messages.findIndex((m) => m.role === "user");
   if (firstUserIdx === -1) return "anon";
-  const first = userTextOf(messages[firstUserIdx]).slice(0, 4096);
+  const first = userTextOf(messages[firstUserIdx]);
   return createHash("sha256").update(first).digest("hex").slice(0, 24);
 }
 
@@ -135,7 +138,12 @@ export function appendReasoningTurn(key: string, turn: ReasoningTurn) {
   };
   const next = cloneTurn(turn);
   const last = entry.turns.at(-1);
-  if (!last || !isExactTurnDuplicate(last, next)) entry.turns.push(next);
+  if (!last || !isExactTurnDuplicate(last, next)) {
+    entry.turns.push(next);
+    if (entry.turns.length > MAX_TURNS_PER_ENTRY) {
+      entry.turns.splice(0, entry.turns.length - MAX_TURNS_PER_ENTRY);
+    }
+  }
   entry.lastAccess = Date.now();
   cache.set(key, entry);
 }
@@ -148,7 +156,7 @@ export function replaceReasoningTurns(key: string, turns: ReasoningTurn[]) {
     threadId: threadIdFor(key),
     lastAccess: Date.now(),
   };
-  entry.turns = turns.map(cloneTurn);
+  entry.turns = turns.slice(-MAX_TURNS_PER_ENTRY).map(cloneTurn);
   entry.lastAccess = Date.now();
   cache.set(key, entry);
 }

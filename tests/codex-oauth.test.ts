@@ -877,6 +877,13 @@ describe("conversationKey + threadIdFor", () => {
     expect(a).toBe(b);
   });
 
+  it("returns different keys when first user turns differ after 4096 characters", () => {
+    const sharedPrefix = "shared session boilerplate".padEnd(4096, "x");
+    const a = conversationKey([{ role: "user", content: `${sharedPrefix}alpha` }]);
+    const b = conversationKey([{ role: "user", content: `${sharedPrefix}beta` }]);
+    expect(a).not.toBe(b);
+  });
+
   it("returns different keys for different first user turns", () => {
     const a = conversationKey([{ role: "user", content: "alpha" }]);
     const b = conversationKey([{ role: "user", content: "beta" }]);
@@ -912,6 +919,17 @@ function responsesSse(events: Array<Record<string, unknown>>): Response {
     status: 200,
     headers: { "content-type": "text/event-stream" },
   });
+}
+
+function textReasoningResponse(text: string, encryptedContent: string): Response {
+  return responsesSse([
+    { type: "response.output_text.delta", delta: text },
+    {
+      type: "response.output_item.done",
+      item: { type: "reasoning", summary: [], encrypted_content: encryptedContent },
+    },
+    { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+  ]);
 }
 
 function streamReply() {
@@ -967,6 +985,7 @@ describe("reasoning cache stream anchoring", () => {
           kind: "assistant_text",
           assistantOrdinal: 0,
           textHash: assistantTextHash("first answer"),
+          textLength: "first answer".length,
         },
         items: [cachedReasoning("enc-first")],
       },
@@ -1207,6 +1226,189 @@ describe("reasoning cache stream anchoring", () => {
     ]);
     expect(error).not.toHaveBeenCalled();
   });
+
+  it("keeps a non-empty reasoning cache intact on a total mismatch", async () => {
+    const firstUser = `total mismatch ${process.pid} ${reasoningTestSequence += 1}`;
+    const key = conversationKey([{ role: "user", content: firstUser }]);
+    const cachedTurn = {
+      anchor: {
+        kind: "assistant_text" as const,
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("foreign answer"),
+      },
+      items: [cachedReasoning("enc-foreign")],
+    };
+    appendReasoningTurn(key, cachedTurn);
+    vi.stubGlobal("fetch", vi.fn(async () => responsesSse([])));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await chatCodexOAuth(
+      streamReply().reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: firstUser },
+          { role: "assistant", content: "local answer" },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    expect(reasoningTurns(key)).toEqual([cachedTurn]);
+    expect(log).toHaveBeenCalledWith(
+      "[codex] reasoning cache mismatch cachedTurns=1 cachedItems=1 matchedTurns=0 droppedTurns=1",
+    );
+  });
+
+  it("logs a metadata-only diagnostic when fallback recovers a direct anchor miss", async () => {
+    const firstUser = `fallback diagnostics ${process.pid} ${reasoningTestSequence += 1}`;
+    const key = conversationKey([{ role: "user", content: firstUser }]);
+    appendReasoningTurn(key, {
+      anchor: {
+        kind: "assistant_text",
+        assistantOrdinal: 2,
+        textHash: assistantTextHash("retained private answer"),
+        textLength: "retained private answer".length,
+      },
+      items: [cachedReasoning("enc-retained-private")],
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => responsesSse([])));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await chatCodexOAuth(
+      streamReply().reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: firstUser },
+          { role: "assistant", content: "retained private answer" },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    const diagnostic = log.mock.calls
+      .map(([line]) => String(line))
+      .find((line) => line.startsWith("[codex] reasoning anchor mismatch"));
+    expect(diagnostic).toMatch(
+      /^\[codex\] reasoning anchor mismatch kind=assistant_text assistantOrdinal=2 items=1 storedLength=23 candidateLength=0 storedHash=[0-9a-f]{8} candidateHash=none$/,
+    );
+    expect(diagnostic).not.toContain("retained private answer");
+    expect(diagnostic).not.toContain("enc-retained-private");
+  });
+
+  it("logs metadata-only diagnostics for fallback anchor failures", async () => {
+    const firstUser = `anchor diagnostics ${process.pid} ${reasoningTestSequence += 1}`;
+    const key = conversationKey([{ role: "user", content: firstUser }]);
+    appendReasoningTurn(key, {
+      anchor: {
+        kind: "assistant_text",
+        assistantOrdinal: 0,
+        textHash: assistantTextHash("private stored answer"),
+        textLength: "private stored answer".length,
+      },
+      items: [cachedReasoning("enc-private")],
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => responsesSse([])));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await chatCodexOAuth(
+      streamReply().reply,
+      {
+        model: "codex",
+        messages: [
+          { role: "user", content: firstUser },
+          { role: "assistant", content: "private candidate answer" },
+          { role: "user", content: "continue" },
+        ],
+      },
+      "gpt-5.6-sol",
+      "test-key",
+    );
+
+    const diagnostic = log.mock.calls
+      .map(([line]) => String(line))
+      .find((line) => line.startsWith("[codex] reasoning anchor mismatch"));
+    expect(diagnostic).toMatch(
+      /^\[codex\] reasoning anchor mismatch kind=assistant_text assistantOrdinal=0 items=1 storedLength=21 candidateLength=24 storedHash=[0-9a-f]{8} candidateHash=[0-9a-f]{8}$/,
+    );
+    expect(diagnostic).not.toContain("private stored answer");
+    expect(diagnostic).not.toContain("private candidate answer");
+    expect(diagnostic).not.toContain("enc-private");
+  });
+
+  it("keeps interleaved colliding conversations as strict prefix extensions", async () => {
+    const firstUser = `interleaved collision ${process.pid} ${reasoningTestSequence += 1}`;
+    const requests: Array<{ input: unknown[] }> = [];
+    const upstreamResponses = [
+      textReasoningResponse("A answer 1", "enc-a-1"),
+      textReasoningResponse("B answer 1", "enc-b-1"),
+      textReasoningResponse("A answer 2", "enc-a-2"),
+      textReasoningResponse("B answer 2", "enc-b-2"),
+      responsesSse([]),
+      responsesSse([]),
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return upstreamResponses.shift()!;
+    }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const send = async (messages: AnthropicMessage[]) => {
+      await chatCodexOAuth(
+        streamReply().reply,
+        { model: "codex", messages },
+        "gpt-5.6-sol",
+        "test-key",
+      );
+    };
+
+    const a0 = [{ role: "user", content: firstUser }] satisfies AnthropicMessage[];
+    const b0 = [{ role: "user", content: firstUser }] satisfies AnthropicMessage[];
+    const a1 = [
+      ...a0,
+      { role: "assistant", content: "A answer 1" },
+      { role: "user", content: "A follow-up 1" },
+    ] satisfies AnthropicMessage[];
+    const b1 = [
+      ...b0,
+      { role: "assistant", content: "B answer 1" },
+      { role: "user", content: "B follow-up 1" },
+    ] satisfies AnthropicMessage[];
+    const a2 = [
+      ...a1,
+      { role: "assistant", content: "A answer 2" },
+      { role: "user", content: "A follow-up 2" },
+    ] satisfies AnthropicMessage[];
+    const b2 = [
+      ...b1,
+      { role: "assistant", content: "B answer 2" },
+      { role: "user", content: "B follow-up 2" },
+    ] satisfies AnthropicMessage[];
+
+    await send(a0);
+    await send(b0);
+    await send(a1);
+    await send(b1);
+    await send(a2);
+    await send(b2);
+
+    for (const [priorIndex, nextIndex] of [[0, 2], [2, 4], [1, 3], [3, 5]]) {
+      const prior = requests[priorIndex].input;
+      const next = requests[nextIndex].input;
+      expect(next.length).toBeGreaterThan(prior.length);
+      expect(JSON.stringify(next.slice(0, prior.length))).toBe(JSON.stringify(prior));
+    }
+    const encryptedContents = (index: number) => requests[index].input
+      .filter((item) => (item as { type?: string }).type === "reasoning")
+      .map((item) => (item as { encrypted_content?: string }).encrypted_content);
+    expect(encryptedContents(4)).toEqual(["enc-a-1", "enc-a-2"]);
+    expect(encryptedContents(5)).toEqual(["enc-b-1", "enc-b-2"]);
+  });
 });
 
 describe("reasoning turns", () => {
@@ -1299,5 +1501,24 @@ describe("reasoning turns", () => {
     });
 
     expect(threadIdFor(key)).toBe(before);
+  });
+
+  it("caps stored reasoning turns at the most recent 200", () => {
+    const key = uniqueReasoningKey("turn-cap");
+    for (let assistantOrdinal = 0; assistantOrdinal < 205; assistantOrdinal += 1) {
+      appendReasoningTurn(key, {
+        anchor: {
+          kind: "assistant_text",
+          assistantOrdinal,
+          textHash: assistantTextHash(`answer ${assistantOrdinal}`),
+        },
+        items: [cachedReasoning(`enc-${assistantOrdinal}`)],
+      });
+    }
+
+    const turns = reasoningTurns(key);
+    expect(turns).toHaveLength(200);
+    expect(turns[0].items[0].encrypted_content).toBe("enc-5");
+    expect(turns.at(-1)?.items[0].encrypted_content).toBe("enc-204");
   });
 });
