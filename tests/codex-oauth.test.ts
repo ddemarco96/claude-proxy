@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   toResponsesTools,
   toResponsesToolChoice,
@@ -10,8 +10,19 @@ import {
   effectiveReasoningEffort,
 } from "../adapters/providers/codex-oauth.js";
 import { parseProviderModel } from "../adapters/map.js";
-import { conversationKey, threadIdFor } from "../adapters/codex-reasoning-cache.js";
+import {
+  appendReasoningTurn,
+  assistantTextHash,
+  conversationKey,
+  reasoningTurns,
+  replaceReasoningTurns,
+  threadIdFor,
+} from "../adapters/codex-reasoning-cache.js";
 import type { AnthropicMessage, AnthropicTool } from "../adapters/types.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("toResponsesTools", () => {
   it("converts Anthropic tools to Responses API function tools and appends web_search", () => {
@@ -603,5 +614,115 @@ describe("conversationKey + threadIdFor", () => {
     const k = conversationKey([{ role: "user", content: "x" }]);
     const t = threadIdFor(k);
     expect(t).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  });
+});
+
+let reasoningTestSequence = 0;
+
+function uniqueReasoningKey(label: string): string {
+  reasoningTestSequence += 1;
+  return conversationKey([
+    { role: "user", content: `reasoning turns ${label} ${process.pid} ${reasoningTestSequence}` },
+  ]);
+}
+
+function cachedReasoning(encryptedContent: string) {
+  return {
+    type: "reasoning" as const,
+    summary: [],
+    encrypted_content: encryptedContent,
+  };
+}
+
+describe("reasoning turns", () => {
+  it("appends reasoning turns without replacing earlier turns", () => {
+    const key = uniqueReasoningKey("append-only");
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash: assistantTextHash("first") },
+      items: [cachedReasoning("enc-1")],
+    });
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 1, textHash: assistantTextHash("second") },
+      items: [cachedReasoning("enc-2")],
+    });
+
+    expect(reasoningTurns(key).map((turn) => turn.items[0].encrypted_content)).toEqual([
+      "enc-1",
+      "enc-2",
+    ]);
+  });
+
+  it("ignores an exact duplicate of the final reasoning turn", () => {
+    const key = uniqueReasoningKey("idempotent-finalize");
+    const turn = {
+      anchor: { kind: "assistant_text" as const, assistantOrdinal: 0, textHash: assistantTextHash("first") },
+      items: [cachedReasoning("enc-1")],
+    };
+
+    appendReasoningTurn(key, turn);
+    appendReasoningTurn(key, turn);
+
+    expect(reasoningTurns(key)).toHaveLength(1);
+  });
+
+  it("keeps identical text on different assistant ordinals as distinct turns", () => {
+    const key = uniqueReasoningKey("repeated-text");
+    const textHash = assistantTextHash("same response");
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash },
+      items: [cachedReasoning("enc-1")],
+    });
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 1, textHash },
+      items: [cachedReasoning("enc-2")],
+    });
+
+    expect(reasoningTurns(key).map((turn) => turn.anchor.assistantOrdinal)).toEqual([0, 1]);
+  });
+
+  it("replaces reasoning turns with retained and rebased turns after a history rewrite", () => {
+    const key = uniqueReasoningKey("rebase");
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 2, textHash: assistantTextHash("retained") },
+      items: [cachedReasoning("enc-retained")],
+    });
+
+    replaceReasoningTurns(key, [
+      {
+        anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash: assistantTextHash("retained") },
+        items: [cachedReasoning("enc-retained")],
+      },
+    ]);
+
+    expect(reasoningTurns(key)).toEqual([
+      {
+        anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash: assistantTextHash("retained") },
+        items: [cachedReasoning("enc-retained")],
+      },
+    ]);
+  });
+
+  it("reaps reasoning turns after thirty minutes of inactivity", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+    const key = uniqueReasoningKey("ttl");
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash: assistantTextHash("first") },
+      items: [cachedReasoning("enc-1")],
+    });
+
+    now.mockReturnValue(10_000 + 30 * 60 * 1000 + 1);
+
+    expect(reasoningTurns(key)).toEqual([]);
+  });
+
+  it("keeps the prompt cache thread ID stable after appending turns", () => {
+    const key = uniqueReasoningKey("thread-id");
+    const before = threadIdFor(key);
+    appendReasoningTurn(key, {
+      anchor: { kind: "assistant_text", assistantOrdinal: 0, textHash: assistantTextHash("first") },
+      items: [cachedReasoning("enc-1")],
+    });
+
+    expect(threadIdFor(key)).toBe(before);
   });
 });

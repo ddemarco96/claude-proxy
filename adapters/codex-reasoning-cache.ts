@@ -11,14 +11,31 @@
 import { createHash } from "crypto";
 import type { AnthropicMessage } from "./types.js";
 
-type ReasoningItem = {
+export type ReasoningItem = {
   type: "reasoning";
   summary: Array<{ type: "summary_text"; text: string }>;
   encrypted_content?: string | null;
 };
 
-type Entry = {
+export type ReasoningAnchor =
+  | {
+      kind: "tool_calls";
+      assistantOrdinal: number;
+      callIds: string[];
+    }
+  | {
+      kind: "assistant_text";
+      assistantOrdinal: number;
+      textHash: string;
+    };
+
+export type ReasoningTurn = {
+  anchor: ReasoningAnchor;
   items: ReasoningItem[];
+};
+
+type Entry = {
+  turns: ReasoningTurn[];
   threadId: string;
   lastAccess: number;
 };
@@ -40,6 +57,40 @@ function userTextOf(m: AnthropicMessage): string {
     .join("\n");
 }
 
+function cloneAnchor(anchor: ReasoningAnchor): ReasoningAnchor {
+  if (anchor.kind === "tool_calls") {
+    return {
+      kind: "tool_calls",
+      assistantOrdinal: anchor.assistantOrdinal,
+      callIds: [...anchor.callIds],
+    };
+  }
+  return {
+    kind: "assistant_text",
+    assistantOrdinal: anchor.assistantOrdinal,
+    textHash: anchor.textHash,
+  };
+}
+
+function cloneItem(item: ReasoningItem): ReasoningItem {
+  return {
+    type: "reasoning",
+    summary: item.summary.map((summary) => ({ ...summary })),
+    ...(item.encrypted_content === undefined ? {} : { encrypted_content: item.encrypted_content }),
+  };
+}
+
+function cloneTurn(turn: ReasoningTurn): ReasoningTurn {
+  return {
+    anchor: cloneAnchor(turn.anchor),
+    items: turn.items.map(cloneItem),
+  };
+}
+
+function isExactTurnDuplicate(a: ReasoningTurn, b: ReasoningTurn): boolean {
+  return JSON.stringify(a.anchor) === JSON.stringify(b.anchor) && JSON.stringify(a.items) === JSON.stringify(b.items);
+}
+
 /** Stable key from the conversation prefix. The first user turn determines the session. */
 export function conversationKey(messages: AnthropicMessage[]): string {
   const firstUserIdx = messages.findIndex((m) => m.role === "user");
@@ -48,11 +99,16 @@ export function conversationKey(messages: AnthropicMessage[]): string {
   return createHash("sha256").update(first).digest("hex").slice(0, 24);
 }
 
+/** Hash exact historical assistant output text for a text-based reasoning anchor. */
+export function assistantTextHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
 /** Returns the conversation's prompt_cache_key (UUID-shaped from the hash). */
 export function threadIdFor(key: string): string {
   if (!cache.has(key)) {
     cache.set(key, {
-      items: [],
+      turns: [],
       threadId: `${key.slice(0, 8)}-${key.slice(8, 12)}-${key.slice(12, 16)}-${key.slice(16, 20)}-${key.slice(20, 24).padEnd(12, "0")}`,
       lastAccess: Date.now(),
     });
@@ -60,29 +116,44 @@ export function threadIdFor(key: string): string {
   return cache.get(key)!.threadId;
 }
 
-/** All cached reasoning items for this conversation, in arrival order. */
-export function reasoningItems(key: string): ReasoningItem[] {
+/** All cached reasoning turns for this conversation, in arrival order. */
+export function reasoningTurns(key: string): ReasoningTurn[] {
   reap();
-  const e = cache.get(key);
-  if (!e) return [];
-  e.lastAccess = Date.now();
-  return e.items;
+  const entry = cache.get(key);
+  if (!entry) return [];
+  entry.lastAccess = Date.now();
+  return entry.turns.map(cloneTurn);
 }
 
-/** Replace the cached reasoning items for this conversation with what the server just sent. */
-export function setReasoningItems(key: string, items: ReasoningItem[]) {
+/** Append a completed response's reasoning at its historical assistant-turn anchor. */
+export function appendReasoningTurn(key: string, turn: ReasoningTurn) {
   reap();
-  const e = cache.get(key) ?? {
-    items: [],
+  const entry = cache.get(key) ?? {
+    turns: [],
     threadId: threadIdFor(key),
     lastAccess: Date.now(),
   };
-  e.items = items;
-  e.lastAccess = Date.now();
-  cache.set(key, e);
+  const next = cloneTurn(turn);
+  const last = entry.turns.at(-1);
+  if (!last || !isExactTurnDuplicate(last, next)) entry.turns.push(next);
+  entry.lastAccess = Date.now();
+  cache.set(key, entry);
+}
+
+/** Replace turns only after transcript-rewrite reconciliation has retained/rebased matches. */
+export function replaceReasoningTurns(key: string, turns: ReasoningTurn[]) {
+  reap();
+  const entry = cache.get(key) ?? {
+    turns: [],
+    threadId: threadIdFor(key),
+    lastAccess: Date.now(),
+  };
+  entry.turns = turns.map(cloneTurn);
+  entry.lastAccess = Date.now();
+  cache.set(key, entry);
 }
 
 function reap() {
   const cutoff = Date.now() - TTL_MS;
-  for (const [k, v] of cache) if (v.lastAccess < cutoff) cache.delete(k);
+  for (const [key, entry] of cache) if (entry.lastAccess < cutoff) cache.delete(key);
 }
