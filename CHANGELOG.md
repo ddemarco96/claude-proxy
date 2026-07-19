@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] — 2026-07-19
+
+### Fixed
++- **Codex reasoning replay now preserves Responses prefix caching.** Encrypted reasoning is retained as append-only, anchored turns and injected immediately before the historical assistant output it belongs to, so monotonically growing Claude histories produce strict byte-stable prefix extensions instead of a mutable reasoning item at position zero.
++- **History rewrite reconciliation.** Compaction and other Claude-side transcript rewrites retain and rebase only validated reasoning anchors, log dropped turns, and skip caching the generated compaction response. `CCX_DISABLE_REASONING_CACHE=1` still disables replay, reconciliation, and appending.
++- **Codex cache telemetry remains compatible.** `cache` continues to count loaded cached reasoning items and `reasoningItems` injected items; request logs now also expose anchored-turn match/drop counts while the existing stream-done telemetry is unchanged.
+
+### Added
++- **`POST /v1/messages/count_tokens`** — a deterministic, advisory Anthropic-shaped input estimate based on UTF-8 serialized system, messages, tools, and tool choice. It does not call an upstream provider.
++- **Bounded `CCX_DIRECT_LOG` telemetry.** Direct logs now rotate synchronously at `CCX_DIRECT_LOG_MAX_BYTES` (default `8388608`, 8 MiB) and retain `CCX_DIRECT_LOG_BACKUPS` generations (default `3`). Normal direct telemetry no longer duplicates launchd stdout; errors still mirror to stderr.
+
 ## [2.0.0] — 2026-07-10
 
 ### Added
